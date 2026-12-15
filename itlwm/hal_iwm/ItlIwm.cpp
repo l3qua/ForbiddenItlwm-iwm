@@ -108,6 +108,16 @@ attach(IOPCIDevice *device)
     }
 #if defined(ITL_AWDL_NATIVE) && defined(AIRPORT_VTD)
     int argument = 0;
+    {
+        if (PE_parse_boot_argn("-itlawdlapgo", &argument, sizeof(argument)))
+            apMacType = IWM_FW_MAC_TYPE_GO;
+        else if (PE_parse_boot_argn("-itlawdlappibss", &argument, sizeof(argument)))
+            apMacType = IWM_FW_MAC_TYPE_PIBSS;
+        else if (PE_parse_boot_argn("-itlawdlapibss", &argument, sizeof(argument)))
+            apMacType = IWM_FW_MAC_TYPE_IBSS;
+        if (apMacType)
+            XYLog("AP mac_type probe armed: type=%d\n", apMacType);
+    }
     const bool awdlForceRequested = PE_parse_boot_argn("-itlawdliwmforce", &argument, sizeof(argument));
     if (awdlForceRequested || PE_parse_boot_argn("-itlawdliwm", &argument, sizeof(argument))) {
         const bool targetMatch = ItlIwmAWDL::target(device->configRead16(kIOPCIConfigVendorID),
@@ -149,6 +159,49 @@ attach(IOPCIDevice *device)
             awdlRocRate24 = awdlRocTxEnabled &&
                 PE_parse_boot_argn("-itlawdliwmrocrate24", &argument, sizeof(argument));
             awdlRxSampleEnabled = PE_parse_boot_argn("-itlawdliwmrxsample", &argument, sizeof(argument));
+            awdlRate54 = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmrate54", &argument, sizeof(argument));
+            awdlBaEnabled = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmba", &argument, sizeof(argument));
+            awdlHtEnabled = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmht", &argument, sizeof(argument));
+            awdlAwSyncEnabled = awdlEnabled &&
+                PE_parse_boot_argn("-itlawdliwmawsync", &argument, sizeof(argument));
+            /* Stall recovery: off by default. l3qua confirmed on the AC 9461 that it breaks
+             * AirDrop and that removing it restores transfers, so it is now opt-in via
+             * -itlawdliwmstallrec instead of opt-out. */
+            awdlStallRecoverEnabled =
+                PE_parse_boot_argn("-itlawdliwmstallrec", &argument, sizeof(argument));
+            /* TXOP 突发：-itlwtxop=<微秒> 给 EDCA 填 txop，-itlawdliwmvo 把数据放 VO。
+             * PE_parse_boot_argn 对 -itlawdliwm* 这串名字会做前缀吞并，实测
+             * 用 -itlawdliwmtxop / -itlawdliwmxtxop 都只能拿回布尔 1；改成
+             * 无关前缀 -itlwtxop 并用字符串解析取值。 */
+            awdlTxVo = awdlTxEnabled &&
+                PE_parse_boot_argn("-itlawdliwmvo", &argument, sizeof(argument));
+            char txopArg[32] = {};
+            if (PE_parse_boot_argn("-itlwtxop", txopArg, sizeof(txopArg))) {
+                const char *val = strchr(txopArg, '=');
+                const unsigned long v = strtoul(val ? val + 1 : txopArg, nullptr, 10);
+                if (v > 0 && v <= 8160)
+                    awdlTxopUS = (unsigned)v;
+            }
+            /* 兜底：开了 VO 但没给 txop 值也走 3008，免得只测到一半变量。 */
+            if (awdlTxVo && !awdlTxopUS)
+                awdlTxopUS = 3008;
+            /* GO 隔离探针：在 LISTENER 上下文上只换 mac_type。 */
+            apGoProbe2 = PE_parse_boot_argn("-itlawdlapgo2", &argument, sizeof(argument));
+            /* GO 决定性实验：GO 保持 + beacon 模板。 */
+            apGoProbe3 = PE_parse_boot_argn("-itlawdlapgo3", &argument, sizeof(argument));
+            awdlAwSyncSched = {};
+            // Entry 0 = extended AW 0, as the wire format defines and as iwx's
+            // iface161 policy assumes until 300 frames calibrate it. A refutation
+            // turns the assumption off and the gate falls back to blind sending.
+            awdlAwSyncSched.assumeZero = true;
+            awdlAwSyncSched.reset();
+            memset(awdlAwSyncAddr, 0, sizeof(awdlAwSyncAddr));
+            awdlAwSyncHeardUS = 0;
+            awdlAwSyncSent = awdlAwSyncDefer = awdlAwSyncUnknown = 0;
+            awdlAwSyncLate = awdlAwSyncReset = 0;
             if (awdlRocEnabled) {
                 if (!awdlTxEnabled && !awdlRocTxEnabled) {
                     // A leading 's' makes the boot argument unambiguously a string.
@@ -166,6 +219,13 @@ attach(IOPCIDevice *device)
             }
             awdlStage = awdlEnabled ? "waiting-for-link" : "no-timer";
             getController()->setProperty("ITLAWDLCoexBackend", "iwm");
+            /* 固件能力位：AP/热点是否在固件声明支持范围内 */
+            getController()->setProperty("ITLAWDLAPCapHotspot",
+                (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_HOTSPOT_SUPPORT) ? 1 : 0), 32);
+            getController()->setProperty("ITLAWDLAPCapUltraHB",
+                (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ? 1 : 0), 32);
+            getController()->setProperty("ITLAWDLAPCapBoundCDB",
+                (uint32_t)(isset(com.sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) ? 1 : 0), 32);
             iwm_awdl_publish();
         } else {
             auto *controller = getController();
@@ -186,6 +246,10 @@ extern bool itlAWDLIwmChannelPlan(uint8_t *, uint32_t *);
 
 namespace {
 constexpr uint32_t listenerMac = IWM_FW_CMD_ID_AND_COLOR(1, 0);
+// M1: aim this far into the peer's availability window, and never hold a frame
+// longer than one AW period waiting for the next one.
+constexpr uint64_t kAwSyncWindowUS = 2000;
+constexpr uint64_t kAwSyncMaxWaitUS = 8000;
 
 uint64_t iwm_awdl_now_us()
 {
@@ -212,7 +276,13 @@ void ItlIwm::iwm_awdl_publish()
     controller->setProperty("ITLAWDLCoexBindStatus", awdlBindingStatus, 32);
     controller->setProperty("ITLAWDLCoexTxSetupResult", uint32_t(awdlTxResult), 32);
     controller->setProperty("ITLAWDLCoexLastError", uint32_t(awdlLastError), 32);
+    iwm_aw_sync_publish();
     controller->setProperty("ITLAWDLCoexAdds", awdlAdds, 32);
+    controller->setProperty("ITLAWDLCoexRecovers", awdlRecovers, 32);
+    controller->setProperty("ITLAWDLCoexTxopUS", awdlTxopUS, 32);
+    controller->setProperty("ITLAWDLCoexDataSeq", awdlDataSeq, 32);
+    controller->setProperty("ITLAWDLCoexTxOnVo", (uint32_t)(awdlTxVo ? 1 : 0), 32);
+    controller->setProperty("ITLAWDLIwmHt", awdlHtEnabled);
     controller->setProperty("ITLAWDLCoexRemoves", awdlRemoves, 32);
     controller->setProperty("ITLAWDLCoexFaults", awdlFaults, 32);
     controller->setProperty("ITLAWDLCoexRxDataPromisc", awdlDataRxPromiscEnabled);
@@ -330,6 +400,79 @@ void ItlIwm::iwm_awdl_publish()
     iwm_awdl_publish_rx(&com);
     if (awdlTxEnabled)
         iwm_awdl_tx_publish();
+}
+
+// M1: learn the peer's own availability windows from its sync frames. The
+// listener has no timeline of its own today, so transmissions are blind; this
+// feeds the shared PeerSchedule from the same parser iwx uses.
+void ItlIwm::iwm_aw_sync_note(const uint8_t *frame, size_t length, unsigned channel, uint64_t nowUS)
+{
+    if (!awdlAwSyncEnabled || !frame || length < 24)
+        return;
+    ItlAWDL::PeerSyncInfo info = {};
+    const bool sync = ItlAWDL::peerSyncFromAction(frame, length, &info);
+    const uint8_t *source = frame + 10; // addr2: the station that sent this frame
+    if (!sync) {
+        // Data from the known peer still says which entries it is awake in; that
+        // is what calibrates the offset instead of trusting entry 0.
+        if (memcmp(source, awdlAwSyncAddr, sizeof(awdlAwSyncAddr)) == 0)
+            awdlAwSyncSched.notePeerFrame(nowUS, uint8_t(channel));
+        return;
+    }
+    if (memcmp(source, awdlAwSyncAddr, sizeof(awdlAwSyncAddr)) != 0) {
+        memcpy(awdlAwSyncAddr, source, sizeof(awdlAwSyncAddr));
+        awdlAwSyncSched.reset();
+        ++awdlAwSyncReset;
+    }
+    awdlAwSyncSched.note(info, nowUS, uint8_t(channel));
+    awdlAwSyncSched.notePeerFrame(nowUS, uint8_t(channel));
+    awdlAwSyncHeardUS = nowUS;
+}
+
+// Returns true when the caller should hold the frame: the peer is known, its
+// schedule is fresh, and we are outside its window. Anything unknown lets the
+// frame go out exactly as it does today, so this can never be worse than blind.
+bool ItlIwm::iwm_aw_sync_wait(uint64_t nowUS, uint64_t *waitUS)
+{
+    if (!awdlAwSyncEnabled || !waitUS)
+        return false;
+    // Same gate iwx uses: away entries and "on our channel but past the first
+    // window" are both worth waiting for, within the cap below.
+    const auto gate = awdlAwSyncSched.sendGate(nowUS, true, kAwSyncWindowUS);
+    if (gate == ItlAWDL::PeerSchedule::SendGate::Open)
+        return false;
+    const uint64_t wait = awdlAwSyncSched.usUntilPresentAw(nowUS, false);
+    if (wait == 0 || wait > kAwSyncMaxWaitUS) {
+        ++awdlAwSyncLate;
+        return false;
+    }
+    *waitUS = wait;
+    ++awdlAwSyncDefer;
+    return true;
+}
+
+void ItlIwm::iwm_aw_sync_publish()
+{
+    auto *controller = getController();
+    const uint64_t now = awdlAwSyncHeardUS ? iwm_awdl_now_us() : 0;
+    controller->setProperty("ITLAWDLIwmAwSyncEnabled", awdlAwSyncEnabled);
+    controller->setProperty("ITLAWDLIwmAwSyncKnown", awdlAwSyncSched.known());
+    controller->setProperty("ITLAWDLIwmAwSyncAwUS", uint64_t(awdlAwSyncSched.awUS()), 64);
+    controller->setProperty("ITLAWDLIwmAwSyncEntryOffset", uint32_t(awdlAwSyncSched.entryOffset()), 32);
+    controller->setProperty("ITLAWDLIwmAwSyncPresent", uint32_t(awdlAwSyncSched.presentEntries()), 32);
+    char sequence[64] = {};
+    size_t used = 0;
+    for (unsigned k = 0; k < 16 && used + 4 < sizeof(sequence); ++k)
+        used += size_t(snprintf(sequence + used, sizeof(sequence) - used, k ? " %u" : "%u",
+                                unsigned(awdlAwSyncSched.channels[k])));
+    controller->setProperty("ITLAWDLIwmAwSyncSeq", sequence);
+    controller->setProperty("ITLAWDLIwmAwSyncStaleUS",
+        uint32_t(now > awdlAwSyncHeardUS ? now - awdlAwSyncHeardUS : 0), 32);
+    controller->setProperty("ITLAWDLIwmAwSyncSent", awdlAwSyncSent, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncDefer", awdlAwSyncDefer, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncUnknown", awdlAwSyncUnknown, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncLate", awdlAwSyncLate, 32);
+    controller->setProperty("ITLAWDLIwmAwSyncResets", awdlAwSyncReset, 32);
 }
 
 void ItlIwm::iwm_awdl_timeout(void *arg)
@@ -932,10 +1075,144 @@ int ItlIwm::iwm_awdl_mac(uint32_t action)
             ac.cw_max = htole16(entry.max);
             ac.aifsn = entry.aifsn;
             ac.fifos_mask = 1U << entry.fifo;
+            /* txop 为 0 时行为与原来等价：每帧重新竞争介质。 */
+            ac.edca_txop = htole16((uint16_t)awdlTxopUS);
         }
         cmd.qos_flags = htole32(IWM_MAC_QOS_FLG_UPDATE_EDCA);
+
+        // 隔离实验：其余字段与 LISTENER 完全相同，唯一改动是 mac_type 这一个字。
+        if (apGoProbe2 && !apGo2Done) {
+            cmd.mac_type = htole32(IWM_FW_MAC_TYPE_GO);
+            const uint64_t epoch = dmaEpoch;
+            const int generation = com.sc_generation;
+            apGo2Err = iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+            apGo2Reset = (dmaEpoch != epoch || generation != com.sc_generation) ? 1 : 0;
+            if (!apGo2Err && !apGo2Reset) {
+                struct iwm_mac_ctx_cmd rm = {};
+                rm.id_and_color = htole32(listenerMac);
+                rm.action = htole32(IWM_FW_CTXT_ACTION_REMOVE);
+                iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(rm), &rm);
+            }
+            apGo2Done = true;
+            if (auto *c = getController()) {
+                c->setProperty("ITLAWDLAPGo2Err", (uint32_t)apGo2Err, 32);
+                c->setProperty("ITLAWDLAPGo2Reset", (uint32_t)apGo2Reset, 32);
+                c->setProperty("ITLAWDLAPGo2Done", (uint32_t)1, 32);
+            }
+            cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+        }
+        // v9 决定性实验：GO 保持 + 下发最小 beacon 模板（-itlawdlapgo3）
+        if (apGoProbe3 && !apGo3Done) {
+            apGo3BcnVer = iwm_lookup_cmd_ver(&com, IWM_LEGACY_GROUP, IWM_BEACON_TEMPLATE_CMD);
+            apGo3TxVer = iwm_lookup_cmd_ver(&com, IWM_LEGACY_GROUP, IWM_TX_CMD);
+            if (apGo3BcnVer != IWM_FW_CMD_VER_UNKNOWN && apGo3BcnVer < 10) {
+                // 固件自报 v6/v7 老布局：本探针只带 v10 布局，宁可不发也不塞错结构。
+                apGo3BeaconErr = 1;
+            } else {
+                const uint32_t bi = 100;
+                auto &go = cmd.go;
+                go.ap.beacon_time = htole32(iwm_read_prph(&com, IWM_DEVICE_SYSTEM_TIME_REG));
+                go.ap.beacon_tsf = 0;
+                go.ap.bi = htole32(bi);
+                go.ap.bi_reciprocal = htole32(iwm_reciprocal(bi));
+                go.ap.dtim_interval = htole32(bi * 2);
+                go.ap.dtim_reciprocal = htole32(iwm_reciprocal(bi * 2));
+                go.ap.mcast_qid = 0;               /* VER2 起已废弃 */
+                go.ap.beacon_template = htole32(listenerMac & IWM_FW_CTXT_ID_MSK);
+                go.ctwin = 0;
+                go.opp_ps_enabled = 0;
+                /* AP 模式组播 FIFO 借用 VO 的 EDCA 参数，与 iwlwifi 一致。 */
+                cmd.ac[IWM_AC_VO].fifos_mask |= (uint8_t)(1U << IWM_TX_FIFO_MCAST);
+                cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT |
+                    IWM_MAC_FILTER_IN_PROBE_REQUEST | IWM_MAC_FILTER_IN_BEACON |
+                    IWM_MAC_FILTER_ACCEPT_GRP);
+                cmd.mac_type = htole32(IWM_FW_MAC_TYPE_GO);
+                const uint64_t epoch = dmaEpoch;
+                const int generation = com.sc_generation;
+                apGo3Err = iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+                apGo3Reset = (dmaEpoch != epoch || generation != com.sc_generation) ? 1 : 0;
+                if (!apGo3Err && !apGo3Reset)
+                    apGo3BeaconErr = iwm_awdl_go_beacon(listenerMac & IWM_FW_CTXT_ID_MSK);
+                else
+                    apGo3BeaconErr = 2;        /* 上下文没立起来，beacon 未尝试 */
+            }
+            apGo3Done = true;
+            if (auto *c = getController()) {
+                c->setProperty("ITLAWDLAPGo3GoErr", (uint32_t)apGo3Err, 32);
+                c->setProperty("ITLAWDLAPGo3Reset", (uint32_t)apGo3Reset, 32);
+                c->setProperty("ITLAWDLAPGo3BcnErr", (uint32_t)apGo3BeaconErr, 32);
+                c->setProperty("ITLAWDLAPGo3BcnVer", (uint32_t)apGo3BcnVer, 32);
+                c->setProperty("ITLAWDLAPGo3TxVer", (uint32_t)apGo3TxVer, 32);
+                c->setProperty("ITLAWDLAPGo3Done", (uint32_t)1, 32);
+            }
+            // 与 v8 的关键差异：不 REMOVE、不退回 LISTENER，让 GO 留在固件里，
+            // 随后 iwm_awdl_binding() 绑定的就是这个 GO 上下文。
+            return apGo3Err;
+        }
     }
     return iwm_send_cmd_pdu(&com, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+}
+
+int ItlIwm::iwm_awdl_go_beacon(uint32_t macCtx)
+{
+    // 5 GHz ch149 的最小开放 ESS beacon：header + fixed + SSID/rates/DS/TIM。
+    static const char ssid[] = "iwm-go-test";
+    static const uint8_t rates[] = {0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+    uint8_t frame[192] = {};
+    size_t n = 0;
+
+    frame[n++] = 0x80;                          /* beacon */
+    frame[n++] = 0x00;
+    frame[n++] = 0x00;                          /* duration */
+    frame[n++] = 0x00;
+    for (int i = 0; i < IEEE80211_ADDR_LEN; i++)
+        frame[n++] = 0xff;                      /* DA = broadcast */
+    memcpy(&frame[n], com.sc_awdl_addr, IEEE80211_ADDR_LEN); n += IEEE80211_ADDR_LEN;
+    memcpy(&frame[n], com.sc_awdl_addr, IEEE80211_ADDR_LEN); n += IEEE80211_ADDR_LEN;  /* SA = BSSID */
+    frame[n++] = 0x00;                          /* seq ctl */
+    frame[n++] = 0x00;
+    for (int i = 0; i < 8; i++)                 /* timestamp：由固件按 TSF 填写 */
+        frame[n++] = 0x00;
+    frame[n++] = 100;                           /* beacon interval = 100 TU */
+    frame[n++] = 0x00;
+    frame[n++] = 0x01;                          /* capability: ESS */
+    frame[n++] = 0x04;                          /*            + short slot */
+    frame[n++] = 0;                             /* SSID IE */
+    frame[n++] = (uint8_t)(sizeof(ssid) - 1);
+    memcpy(&frame[n], ssid, sizeof(ssid) - 1); n += sizeof(ssid) - 1;
+    frame[n++] = 1;                             /* supported rates */
+    frame[n++] = (uint8_t)sizeof(rates);
+    memcpy(&frame[n], rates, sizeof(rates)); n += sizeof(rates);
+    frame[n++] = 3;                             /* DS parameter: ch149 */
+    frame[n++] = 1;
+    frame[n++] = 149;
+    const size_t timIdx = n;
+    frame[n++] = 5;                             /* TIM IE */
+    frame[n++] = 4;
+    frame[n++] = 0;                             /* dtim count */
+    frame[n++] = 2;                             /* dtim period */
+    frame[n++] = 0;                             /* bitmap ctl */
+    frame[n++] = 0;                             /* partial virtual bitmap */
+
+    struct iwm_mac_beacon_cmd_v10 beacon = {};
+    beacon.byte_cnt = htole16((uint16_t)n);
+    beacon.flags = htole16(13);                 /* IWL_RATE_6M_PLCP */
+    beacon.link_id = htole32(macCtx);
+    beacon.tim_idx = htole32((uint32_t)timIdx);
+    beacon.tim_size = htole32(4);
+
+    struct iwm_host_cmd request = {};
+    request.id = IWM_BEACON_TEMPLATE_CMD;
+    request.len[0] = sizeof(beacon);
+    request.data[0] = &beacon;
+    request.len[1] = (uint16_t)n;
+    request.data[1] = frame;
+    const int error = iwm_send_cmd(&com, &request);
+    // 固件对这个命令也会回一帧；没有 WANT_RESP 时由 iwm_cmd_done 丢弃。
+    // 跑到这里 error 非 0 只有 DMA/超时两类，超时需要和真失败分开记。
+    if (error == EWOULDBLOCK)
+        return 1000;
+    return error;
 }
 
 int ItlIwm::iwm_awdl_binding(bool add)
@@ -1108,6 +1385,21 @@ void ItlIwm::iwm_awdl_tick()
             return;
         }
     }
+    // M5: a transfer can freeze with the peer's feedback gone. Nothing on our
+    // side is dropped (every RX counter stays at zero) and the station link is
+    // healthy, but completions stop while frames are still being submitted.
+    // Tearing the context down makes the next tick rebuild it, which is exactly
+    // what toggling AirDrop by hand does.
+    if (awdlStallRecoverEnabled && awdlBound && awdlTxEnabled && !awdlBusy && !awdlBlocked && !dmaDetaching &&
+        awdlTx.lastData && now - awdlTx.lastData < 10000000 &&
+        awdlLastCompleteUS && now - awdlLastCompleteUS > 3000000 &&
+        awdlRecovers < 20) {
+        ++awdlRecovers;
+        awdlStage = "stall-recover";
+        iwm_awdl_remove();
+        iwm_awdl_arm(1);
+        return;
+    }
     if (!channel) {
         awdlReadyAt = 0;
         awdlStage = "waiting-for-eligible-link";
@@ -1161,6 +1453,9 @@ void ItlIwm::iwm_awdl_tick()
         }
     }
     if (awdlTxEnabled && iwm_awdl_active(&com)) {
+        const int baResult = awdlBaEnabled ? iwm_awdl_ba_request(&com) : 0;
+        if (awdlBaEnabled && awdlBaAccepted && !awdlBaStaApplied)
+            iwm_awdl_ba_apply(&com);
         const int result = iwm_awdl_tx_tick(&com, com.sc_awdl_channel, com.sc_awdl_addr);
         if (result) {
             iwm_awdl_fault(result);
@@ -1179,6 +1474,20 @@ void ItlIwm::iwm_awdl_tick()
     }
     unsigned delay = awdlRocTxEnabled && awdlRoc.phase != ItlIwmAWDL::RocWindow::Idle ? 3 :
         awdlBound && awdlTxEnabled ? 20 : 250;
+    // A 20 ms tick with four frames per tick caps the listener near 300 KB/s.
+    // While AirDrop is actually moving data, tick at 2 ms so the queue drains at
+    // the rate the peer's windows allow; fall back to 20 ms when it goes quiet.
+    if (awdlBound && awdlTxEnabled) {
+        const uint64_t lastData = awdlTx.lastData;
+        // Holding the fast cadence for 10 s keeps an AirDrop pause from dropping
+        // the tick back to the 20 ms / 4 frame crawl, which a pause-then-resume
+        // pattern would otherwise pay for on every cycle.
+        // 2 ms and 8 frames per tick leaves room in the timeline for the peer's
+        // feedback frames; a 1 ms / 48 frame burst starves them and the transfer
+        // stalls around 30 MB with both directions idle.
+        if (lastData && iwm_awdl_now_us() - lastData < 10000000)
+            delay = 2;
+    }
     const bool waitingForVisit = awdlRocTxEnabled ? awdlRocTx.planInitialized && awdlRocNext != UINT64_MAX :
         awdlRocEnabled && awdlRocVisits < ItlIwmAWDL::rocMaxVisits && awdlRocNext != 0;
     if ((awdlRocPlanEnabled || !channel) && waitingForVisit && !awdlRocBlocked &&
